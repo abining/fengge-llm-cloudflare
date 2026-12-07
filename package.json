@@ -1,0 +1,19 @@
+{
+  "name": "fengge-llm-cloudflare",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "node --input-type=module -e \"import { mkdirSync, copyFileSync } from 'node:fs'; mkdirSync('dist', { recursive: true }); copyFileSync('src/index.html', 'dist/index.html');\"",
+    "predev": "npm run build",
+    "dev": "wrangler dev --local",
+    "start": "npm run dev",
+    "test": "node --test src/worker.test.js"
+  },
+  "devDependencies": {
+    "wrangler": "4.171.1"
+  }
+}

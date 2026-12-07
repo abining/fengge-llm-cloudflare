@@ -1,0 +1,32 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "fengge-llm-cloudflare",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-07",
+  // This scaffold is for local development. No public routes are configured.
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api", "/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "fengge-cloudflare-local",
+      // Placeholder only. Create a dedicated D1 database before deployment.
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "remote": false
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "MEDIA",
+      // Placeholder only. Create a dedicated bucket before deployment.
+      "bucket_name": "fengge-cloudflare-local-placeholder",
+      "remote": false
+    }
+  ]
+}

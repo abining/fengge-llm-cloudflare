@@ -1,0 +1,43 @@
+name: Cloudflare Worker CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-build-preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set up Node.js 22
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc9ba9c38 # v6
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Run Worker tests
+        run: npm test
+      - name: Build static assets
+        run: npm run build
+      - name: Validate Wrangler configuration and local preview
+        run: |
+          ./node_modules/.bin/wrangler dev --local --ip 127.0.0.1 --port 8791 > /tmp/wrangler.log 2>&1 &
+          worker_pid=$!
+          trap 'kill "$worker_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:8791/api/health > /tmp/health.json; then break; fi
+            sleep 1
+          done
+          node -e "const h=JSON.parse(require('node:fs').readFileSync('/tmp/health.json','utf8')); if(h.stage!=='scaffold'||h.businessFeaturesReady!==false) process.exit(1)"
