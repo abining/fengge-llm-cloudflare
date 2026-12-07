@@ -8,12 +8,13 @@
   },
   "scripts": {
     "build": "node --input-type=module -e \"import { mkdirSync, copyFileSync } from 'node:fs'; mkdirSync('dist', { recursive: true }); copyFileSync('src/index.html', 'dist/index.html');\"",
-    "predev": "npm run build",
+    "predev": "npm run build && wrangler d1 migrations apply fengge-cloudflare-local --local",
     "dev": "wrangler dev --local",
     "start": "npm run dev",
-    "test": "node --test src/worker.test.js"
+    "test": "node --test src/worker.test.js src/providers.test.js src/data/data.test.js src/auth/session.test.js src/auth/email.test.js"
   },
   "devDependencies": {
+    "miniflare": "5.20261203.0-beta",
     "wrangler": "4.171.1"
   }
 }

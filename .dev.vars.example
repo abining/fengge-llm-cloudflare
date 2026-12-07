@@ -1,0 +1,19 @@
+# Copy to .dev.vars locally. Never commit real values.
+OTP_SECRET=replace-with-a-random-secret-at-least-32-characters-long
+RESEND_API_KEY=
+EMAIL_FROM=noreply@example.test
+ADMIN_EMAILS=
+
+# Optional providers remain disabled unless explicitly configured.
+CHAT_PROVIDER=disabled
+MODEL_BASE_URL=
+MODEL_API_KEY=
+MODEL_NAME=
+MODEL_TIMEOUT_MS=60000
+MODEL_MAX_TOKENS=2048
+TTS_PROVIDER=disabled
+TTS_BASE_URL=
+TTS_API_KEY=
+TTS_MODEL=
+TTS_VOICE=
+TTS_VOICE_AUTHORIZED=false

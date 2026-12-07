@@ -3,37 +3,129 @@
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Cloudflare 项目骨架</title>
+    <title>峰聊 · 登录</title>
     <style>
       :root { color-scheme: light; font-family: system-ui, sans-serif; color: #172033; background: #f4f6fa; }
       body { margin: 0; padding: 48px 20px; }
-      main { max-width: 720px; margin: 0 auto; padding: 32px; background: white; border: 1px solid #dde2eb; border-radius: 16px; }
-      h1 { margin-top: 0; font-size: 28px; }
-      p, li { line-height: 1.7; }
+      main { max-width: 520px; margin: 0 auto; padding: 32px; background: white; border: 1px solid #dde2eb; border-radius: 18px; box-shadow: 0 18px 48px #14213d0d; }
+      h1 { margin: 0 0 8px; font-size: 28px; }
+      p { line-height: 1.7; color: #596579; }
+      label { display: block; margin: 18px 0 7px; font-weight: 600; }
+      input, select, button { box-sizing: border-box; width: 100%; min-height: 46px; border: 1px solid #cbd3df; border-radius: 9px; padding: 10px 12px; font: inherit; }
+      button { margin-top: 16px; background: #1849a9; border-color: #1849a9; color: white; font-weight: 650; cursor: pointer; }
+      button.secondary { background: white; color: #1849a9; }
+      button:disabled { opacity: .6; cursor: wait; }
+      #message { min-height: 28px; }
+      #account { margin-top: 22px; padding: 18px; background: #f4f6fa; border-radius: 12px; }
+      #account[hidden], #code-step[hidden] { display: none; }
+      #health { margin-top: 20px; font-size: 13px; }
       a { color: #1458b5; }
       code { background: #eef1f7; padding: 2px 5px; border-radius: 4px; }
-      pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #eef1f7; padding: 16px; border-radius: 8px; }
     </style>
   </head>
   <body>
     <main>
-      <h1>Cloudflare 项目骨架已启动</h1>
-      <p>这是独立项目的本地开发起点，包含 Worker、静态页面、D1 数据库绑定和 R2 文件存储绑定。</p>
-      <ul>
-        <li>D1 和 R2 默认使用本地模拟，配置中的资源名称与 ID 是占位值。</li>
-        <li>健康检查仅确认运行时绑定存在，不代表数据库或存储连通性已经验证。</li>
-        <li>登录、对话、计费和媒体功能尚未实现，当前页面不能用于生产业务。</li>
-      </ul>
-      <p><a href="/api/health">查看健康检查 JSON</a></p>
-      <pre id="health" role="status" aria-live="polite">正在读取健康状态…</pre>
+      <h1>峰聊</h1>
+      <p>使用邮箱验证码登录。尚在开发中，请勿用于生产或存放敏感内容。</p>
+      <form id="login-form">
+        <label for="purpose">操作</label>
+        <select id="purpose" name="purpose">
+          <option value="register">创建账户</option>
+          <option value="login">登录</option>
+        </select>
+        <label for="email">邮箱</label>
+        <input id="email" name="email" type="email" autocomplete="email" maxlength="254" required>
+        <div id="code-step" hidden>
+          <label for="code">验证码</label>
+          <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6">
+        </div>
+        <button id="submit" type="submit">发送验证码</button>
+      </form>
+      <p id="message" role="status" aria-live="polite"></p>
+      <section id="account" hidden>
+        <strong id="account-email"></strong>
+        <p>邮箱验证成功。对话、语音、积分和管理功能仍在开发中。</p>
+        <button id="logout" class="secondary" type="button">退出登录</button>
+      </section>
+      <p><a href="/api/health">服务状态</a></p>
+      <pre id="health" role="status" aria-live="polite">正在读取服务状态…</pre>
     </main>
     <script type="module">
       const output = document.getElementById("health");
+      const form = document.getElementById("login-form");
+      const message = document.getElementById("message");
+      const codeStep = document.getElementById("code-step");
+      const submit = document.getElementById("submit");
+      const account = document.getElementById("account");
+      let challengeId = null;
+
+      function showAccount(user) {
+        document.getElementById("account-email").textContent = user.email;
+        account.hidden = false;
+        form.hidden = true;
+      }
+
+      async function responseJson(response) {
+        try { return await response.json(); } catch { return {}; }
+      }
+
+      async function loadAccount() {
+        try {
+          const response = await fetch("/api/auth/me", { cache: "no-store" });
+          if (response.ok) showAccount((await responseJson(response)).user);
+        } catch { /* The login form remains available while the API is offline. */ }
+      }
+
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        message.textContent = "";
+        submit.disabled = true;
+        try {
+          if (!challengeId) {
+            const response = await fetch("/api/auth/challenges", {
+              method: "POST", headers: { "content-type": "application/json" },
+              body: JSON.stringify({ email: form.email.value, purpose: form.purpose.value })
+            });
+            const result = await responseJson(response);
+            if (response.status === 429) throw new Error("发送太频繁，请稍后再试。");
+            if (!response.ok || !result.challengeId) throw new Error("验证码暂时无法发送，请检查服务配置后重试。");
+            challengeId = result.challengeId;
+            codeStep.hidden = false;
+            form.code.required = true;
+            submit.textContent = "验证并登录";
+            message.textContent = "如果该邮箱可以使用，验证码会发送到邮箱；请在 10 分钟内输入。";
+            form.code.focus();
+          } else {
+            const response = await fetch("/api/auth/session", {
+              method: "POST", headers: { "content-type": "application/json" },
+              body: JSON.stringify({ challengeId, code: form.code.value })
+            });
+            const result = await responseJson(response);
+            if (!response.ok) throw new Error(response.status === 401 ? "验证码无效或已过期，请重新获取。" : "登录暂时不可用，请重试。");
+            showAccount(result.user);
+          }
+        } catch (error) {
+          message.textContent = error.message || "请求失败，请稍后重试。";
+          if (challengeId && error.message?.includes("过期")) {
+            challengeId = null;
+            codeStep.hidden = true;
+            form.code.required = false;
+            submit.textContent = "发送验证码";
+          }
+        } finally { submit.disabled = false; }
+      });
+
+      document.getElementById("logout").addEventListener("click", async () => {
+        const response = await fetch("/api/auth/logout", { method: "POST" });
+        if (response.ok) location.reload();
+      });
+
+      await loadAccount();
       try {
         const response = await fetch("/api/health", { cache: "no-store" });
         const health = await response.json();
         output.textContent = JSON.stringify(health, null, 2);
-        if (!response.ok) output.prepend("配置尚未就绪：\n");
+        if (!response.ok) output.prepend("服务配置尚未就绪：\n");
       } catch {
         output.textContent = "暂时无法获取健康状态，请确认本地 Worker 已启动。";
       }
