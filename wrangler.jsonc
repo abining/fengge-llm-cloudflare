@@ -3,6 +3,7 @@
   "name": "fengge-llm-cloudflare",
   "main": "src/worker.js",
   "compatibility_date": "2026-12-07",
+  "triggers": { "crons": ["*/15 * * * *"] },
   // This scaffold is for local development. No public routes are configured.
   "workers_dev": false,
   "preview_urls": false,

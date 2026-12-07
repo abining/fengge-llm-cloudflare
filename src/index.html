@@ -18,6 +18,8 @@
       #message { min-height: 28px; }
       #account { margin-top: 22px; padding: 18px; background: #f4f6fa; border-radius: 12px; }
       #account[hidden], #code-step[hidden] { display: none; }
+      #chat-form { margin-top: 20px; }
+      #chat-result { min-height: 48px; white-space: pre-wrap; overflow-wrap: anywhere; }
       #health { margin-top: 20px; font-size: 13px; }
       a { color: #1458b5; }
       code { background: #eef1f7; padding: 2px 5px; border-radius: 4px; }
@@ -44,7 +46,13 @@
       <p id="message" role="status" aria-live="polite"></p>
       <section id="account" hidden>
         <strong id="account-email"></strong>
-        <p>邮箱验证成功。对话、语音、积分和管理功能仍在开发中。</p>
+        <p id="balance">正在读取积分…</p>
+        <form id="chat-form">
+          <label for="prompt">对话</label>
+          <textarea id="prompt" name="prompt" maxlength="12000" required rows="4" style="box-sizing:border-box;width:100%;padding:10px 12px;border:1px solid #cbd3df;border-radius:9px;font:inherit"></textarea>
+          <button id="chat-submit" type="submit">发送（按配置扣除积分）</button>
+        </form>
+        <p id="chat-result" role="status" aria-live="polite"></p>
         <button id="logout" class="secondary" type="button">退出登录</button>
       </section>
       <p><a href="/api/health">服务状态</a></p>
@@ -57,12 +65,17 @@
       const codeStep = document.getElementById("code-step");
       const submit = document.getElementById("submit");
       const account = document.getElementById("account");
+      const chatForm = document.getElementById("chat-form");
+      const chatResult = document.getElementById("chat-result");
       let challengeId = null;
 
       function showAccount(user) {
         document.getElementById("account-email").textContent = user.email;
         account.hidden = false;
         form.hidden = true;
+        fetch("/api/account", { cache: "no-store" }).then(responseJson).then((result) => {
+          document.getElementById("balance").textContent = result.account ? `可用积分：${result.account.balance}` : "暂时无法读取积分。";
+        }).catch(() => { document.getElementById("balance").textContent = "暂时无法读取积分。"; });
       }
 
       async function responseJson(response) {
@@ -113,6 +126,43 @@
             submit.textContent = "发送验证码";
           }
         } finally { submit.disabled = false; }
+      });
+
+      chatForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const button = document.getElementById("chat-submit");
+        button.disabled = true;
+        chatResult.textContent = "正在请求…";
+        try {
+          const response = await fetch("/api/chat", {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ idempotencyKey: crypto.randomUUID(), messages: [{ role: "user", content: chatForm.prompt.value }] })
+          });
+          if (!response.ok) {
+            const result = await responseJson(response);
+            const messages = {
+              chat_not_configured: "对话服务尚未配置，未扣除积分。",
+              chat_billing_not_configured: "计费暂不可用，未发送请求。",
+              insufficient_credits: "积分不足。",
+              unauthorized: "登录状态已失效，请重新登录。"
+            };
+            throw new Error(messages[result.error] || "对话请求失败，预留积分已退回（如上游失败）。");
+          }
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let text = "";
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            text += decoder.decode(value, { stream: true });
+          }
+          const chunks = text.split("\n\n").map((line) => line.replace(/^data: /, "")).filter((line) => line && line !== "[DONE]").map((line) => JSON.parse(line).text);
+          chatResult.textContent = chunks.join("") || "模型返回了空回复。";
+          const accountResponse = await fetch("/api/account", { cache: "no-store" });
+          const accountData = await responseJson(accountResponse);
+          if (accountData.account) document.getElementById("balance").textContent = `可用积分：${accountData.account.balance}`;
+        } catch (error) { chatResult.textContent = error.message || "对话请求失败。"; }
+        finally { button.disabled = false; }
       });
 
       document.getElementById("logout").addEventListener("click", async () => {

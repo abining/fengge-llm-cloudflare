@@ -1,6 +1,8 @@
-import { claimOtpSend, consumeChallenge, createChallenge, creditAccount, debitAccount, getAccount, getLedger, getSession, revokeSession } from "./data/index.js";
+import { claimAiRequest, claimOtpSend, consumeChallenge, createChallenge, creditAccount, completeAiDebit, getAccount, getAiDebitRequest, getLedger, getSession, reconcileStaleAiDebits, refundAccount, reserveAiDebit, revokeSession } from "./data/index.js";
 import { sendOtpEmail } from "./auth/email.js";
 import { clearSessionCookie, createOtp, newSessionToken, otpDigest, readCookie, sessionCookie, sessionTokenHash } from "./auth/session.js";
+import { createChatProvider, createTtsProvider } from "./providers/index.js";
+import { deleteMedia, getMedia, purgeExpiredMedia, storeMedia } from "./media/index.js";
 
 function json(body, status = 200, headers = {}) {
   return Response.json(body, {
@@ -151,9 +153,293 @@ async function accountRoute(request, env, pathname) {
   return json({ error: "not_found" }, 404);
 }
 
+function chatConfiguration(env) {
+  return env.CHAT_PROVIDER === "openai-compatible" &&
+    typeof env.MODEL_BASE_URL === "string" && env.MODEL_BASE_URL.trim() &&
+    typeof env.MODEL_API_KEY === "string" && env.MODEL_API_KEY.trim() &&
+    typeof env.MODEL_NAME === "string" && env.MODEL_NAME.trim();
+}
+
+async function chatRoute(request, env) {
+  if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405, { allow: "POST" });
+  if (!sameOrigin(request)) return json({ error: "forbidden" }, 403);
+  const auth = await authenticatedUser(request, env);
+  if (!auth) return json({ error: "unauthorized" }, 401);
+  if (!chatConfiguration(env)) return json({ error: "chat_not_configured" }, 503);
+
+  const input = await readJson(request);
+  if (!input || !Array.isArray(input.messages) || !input.messages.length || input.messages.length > 100 || input.messages.some((message) => !message || !["system", "user", "assistant"].includes(message.role) || typeof message.content !== "string" || message.content.length > 12000)) {
+    return json({ error: "invalid_request" }, 400);
+  }
+  if (typeof input.idempotencyKey !== "string" || input.idempotencyKey.length < 8 || input.idempotencyKey.length > 123) return json({ error: "invalid_request" }, 400);
+  const amount = env.CHAT_CREDIT_COST === undefined || env.CHAT_CREDIT_COST === "" ? 1 : Number(env.CHAT_CREDIT_COST);
+  if (!Number.isSafeInteger(amount) || amount < 1 || amount > 1000000) return json({ error: "chat_billing_not_configured" }, 503);
+
+  const requestId = crypto.randomUUID();
+  if (!(await claimAiRequest(env.DB, { userId: auth.user.id, requestId, now: Date.now() }))) return json({ error: "ai_rate_limited" }, 429, { "retry-after": "3600" });
+
+  let reservation;
+  try {
+    reservation = await reserveAiDebit(env.DB, {
+      userId: auth.user.id,
+      amount,
+      idempotencyKey: `chat:${input.idempotencyKey}`,
+      reason: "chat completion",
+      requestType: "chat",
+      now: Date.now()
+    });
+  } catch (error) {
+    const status = error?.code === "insufficient_credits" ? 402 : error?.code === "account_not_found" ? 404 : error?.code === "invalid_input" ? 400 : 503;
+    return json({ error: error?.code || "chat_billing_unavailable" }, status);
+  }
+  if (reservation.replayed) return json({ error: reservation.request?.status === "pending" ? "chat_request_pending" : "chat_request_replayed" }, 409);
+
+  const cancellation = new AbortController();
+  const abortForRequest = () => cancellation.abort(request.signal.reason);
+  if (request.signal.aborted) abortForRequest();
+  else request.signal.addEventListener("abort", abortForRequest, { once: true });
+  const provider = createChatProvider(env);
+  const iterator = provider.stream(input.messages, { signal: cancellation.signal })[Symbol.asyncIterator]();
+  let firstChunk;
+  try {
+    firstChunk = await iterator.next();
+  } catch (error) {
+    request.signal.removeEventListener("abort", abortForRequest);
+    try {
+      await refundAccount(env.DB, {
+        userId: auth.user.id,
+        debitId: reservation.id,
+        idempotencyKey: `chat-refund:${reservation.id}`,
+        reason: "chat provider failure",
+        now: Date.now()
+      });
+    } catch {
+      return json({ error: "chat_refund_unavailable" }, 503);
+    }
+    const code = error?.code || "CHAT_UNAVAILABLE";
+    const status = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? error.status : 502;
+    return json({ error: code.toLowerCase() }, status);
+  }
+
+  const encoder = new TextEncoder();
+  const operationKey = `chat:${input.idempotencyKey}`;
+  let settled = false;
+  let refunded = false;
+  const refund = async () => {
+    if (settled || refunded) return;
+    await refundAccount(env.DB, {
+      userId: auth.user.id,
+      debitId: reservation.id,
+      idempotencyKey: `chat-refund:${reservation.id}`,
+      reason: "chat provider failure",
+      now: Date.now()
+    });
+    refunded = true;
+  };
+  const cleanup = () => request.signal.removeEventListener("abort", abortForRequest);
+  const body = new ReadableStream({
+    async start(controller) {
+      if (firstChunk.done) {
+        try {
+          const completion = await completeAiDebit(env.DB, { userId: auth.user.id, idempotencyKey: operationKey, now: Date.now() });
+          if (completion.status !== "completed") throw Object.assign(new Error("request_expired"), { code: "AI_REQUEST_EXPIRED" });
+          settled = true;
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+          cleanup();
+        } catch (error) {
+          await refund().catch(() => {});
+          controller.error(error);
+          cleanup();
+        }
+      } else {
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ text: firstChunk.value })}\n\n`));
+      }
+    },
+    async pull(controller) {
+      try {
+        const next = await iterator.next();
+        if (next.done) {
+          const completion = await completeAiDebit(env.DB, { userId: auth.user.id, idempotencyKey: operationKey, now: Date.now() });
+          if (completion.status !== "completed") throw Object.assign(new Error("request_expired"), { code: "AI_REQUEST_EXPIRED" });
+          settled = true;
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+          cleanup();
+          return;
+        }
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ text: next.value })}\n\n`));
+      } catch (error) {
+        try {
+          await refund();
+          const code = error?.code || "CHAT_UNAVAILABLE";
+          controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ error: code.toLowerCase() })}\n\n`));
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+        } catch {
+          controller.error(new Error("chat_stream_failed"));
+        }
+        cleanup();
+      }
+    },
+    async cancel(reason) {
+      cancellation.abort(reason);
+      await iterator.return?.();
+      await refund();
+      cleanup();
+    }
+  });
+  return new Response(body, {
+    status: 200,
+    headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "x-credit-cost": String(reservation.delta * -1) }
+  });
+}
+
+function ttsConfiguration(env) {
+  return env.TTS_PROVIDER === "openai-compatible" &&
+    typeof env.TTS_BASE_URL === "string" && env.TTS_BASE_URL.trim() &&
+    typeof env.TTS_API_KEY === "string" && env.TTS_API_KEY.trim() &&
+    typeof env.TTS_MODEL === "string" && env.TTS_MODEL.trim() &&
+    typeof env.TTS_VOICE === "string" && env.TTS_VOICE.trim() &&
+    env.TTS_VOICE_AUTHORIZED === "true";
+}
+
+async function ttsRoute(request, env) {
+  if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405, { allow: "POST" });
+  if (!sameOrigin(request)) return json({ error: "forbidden" }, 403);
+  const auth = await authenticatedUser(request, env);
+  if (!auth) return json({ error: "unauthorized" }, 401);
+  const input = await readJson(request);
+  if (!input || typeof input.text !== "string" || !input.text.trim() || input.text.length > 12000 || typeof input.idempotencyKey !== "string" || input.idempotencyKey.length < 8 || input.idempotencyKey.length > 124) return json({ error: "invalid_request" }, 400);
+  const operationKey = `tts:${input.idempotencyKey}`;
+  let existingRequest;
+  try {
+    existingRequest = await getAiDebitRequest(env.DB, { userId: auth.user.id, idempotencyKey: operationKey });
+  } catch {
+    return json({ error: "tts_billing_unavailable" }, 503);
+  }
+  if (existingRequest) {
+    if (existingRequest.request.type !== "tts") return json({ error: "idempotency_conflict" }, 409);
+    if (existingRequest.request.status === "completed" && existingRequest.request.resultMediaId) {
+      if (!env.MEDIA || typeof env.MEDIA.get !== "function") return json({ error: "media_unavailable" }, 503);
+      try {
+        const existing = await getMedia(env.DB, env.MEDIA, { id: existingRequest.request.resultMediaId, userId: auth.user.id, now: Date.now() });
+        if (existing) return json({ media: existing.media, charge: { amount: existingRequest.amount, currency: "credits", status: "settled" } }, 201);
+        return json({ error: "tts_result_expired" }, 410);
+      } catch {
+        return json({ error: "media_service_unavailable" }, 503);
+      }
+    }
+    return json({ error: existingRequest.request.status === "pending" ? "tts_request_pending" : "tts_request_replayed" }, 409);
+  }
+  if (!ttsConfiguration(env)) return json({ error: "tts_not_configured" }, 503);
+  if (!env.MEDIA || typeof env.MEDIA.put !== "function" || typeof env.MEDIA.get !== "function" || typeof env.MEDIA.delete !== "function") return json({ error: "media_unavailable" }, 503);
+  const amount = env.TTS_CREDIT_COST === undefined || env.TTS_CREDIT_COST === "" ? 1 : Number(env.TTS_CREDIT_COST);
+  if (!Number.isSafeInteger(amount) || amount < 1 || amount > 1000000) return json({ error: "tts_billing_not_configured" }, 503);
+
+  const requestId = crypto.randomUUID();
+  if (!(await claimAiRequest(env.DB, { userId: auth.user.id, requestId, now: Date.now() }))) return json({ error: "ai_rate_limited" }, 429, { "retry-after": "3600" });
+
+  let reservation;
+  try {
+    reservation = await reserveAiDebit(env.DB, {
+      userId: auth.user.id,
+      amount,
+      idempotencyKey: operationKey,
+      reason: "speech synthesis",
+      requestType: "tts",
+      now: Date.now()
+    });
+  } catch (error) {
+    const status = error?.code === "insufficient_credits" ? 402 : error?.code === "account_not_found" ? 404 : error?.code === "invalid_input" ? 400 : 503;
+    return json({ error: error?.code || "tts_billing_unavailable" }, status);
+  }
+  if (reservation.replayed) return json({ error: reservation.request?.status === "pending" ? "tts_request_pending" : "tts_request_replayed" }, 409);
+
+  let storedMedia;
+  const cancellation = new AbortController();
+  const abortForRequest = () => cancellation.abort(request.signal.reason);
+  if (request.signal.aborted) abortForRequest();
+  else request.signal.addEventListener("abort", abortForRequest, { once: true });
+  try {
+    const audio = await createTtsProvider(env).synthesize(input.text, { signal: cancellation.signal });
+    cancellation.signal.throwIfAborted();
+    const now = Date.now();
+    const ttl = env.MEDIA_TTL_MS === undefined || env.MEDIA_TTL_MS === "" ? 7 * 24 * 60 * 60 * 1000 : Number(env.MEDIA_TTL_MS);
+    if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > 30 * 24 * 60 * 60 * 1000) throw Object.assign(new Error("configuration"), { code: "MEDIA_CONFIGURATION", status: 503 });
+    storedMedia = await storeMedia(env.DB, env.MEDIA, {
+      userId: auth.user.id,
+      body: audio.bytes,
+      contentType: audio.contentType,
+      expiresAt: now + ttl,
+      now
+    });
+    cancellation.signal.throwIfAborted();
+    const completion = await completeAiDebit(env.DB, { userId: auth.user.id, idempotencyKey: `tts:${input.idempotencyKey}`, resultMediaId: storedMedia.id, now: Date.now() });
+    if (completion.status !== "completed") throw Object.assign(new Error("request_expired"), { code: "AI_REQUEST_EXPIRED", status: 409 });
+    return json({ media: storedMedia, charge: { amount, currency: "credits", status: "settled" } }, 201);
+  } catch (error) {
+    request.signal.removeEventListener("abort", abortForRequest);
+    cancellation.abort(error);
+    if (storedMedia?.id) await deleteMedia(env.DB, env.MEDIA, { id: storedMedia.id, userId: auth.user.id, now: Date.now() }).catch(() => {});
+    try {
+      await refundAccount(env.DB, {
+        userId: auth.user.id,
+        debitId: reservation.id,
+        idempotencyKey: `tts-refund:${reservation.id}`,
+        reason: "speech synthesis failure",
+        now: Date.now()
+      });
+    } catch (refundError) {
+      if (refundError?.code === "already_refunded") return json({ error: "ai_request_expired" }, 409);
+      return json({ error: "tts_refund_unavailable" }, 503);
+    }
+    const code = error?.code || "TTS_UNAVAILABLE";
+    const status = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? error.status : 503;
+    return json({ error: code.toLowerCase() }, status);
+  }
+  finally {
+    request.signal.removeEventListener("abort", abortForRequest);
+  }
+}
+
+async function mediaRoute(request, env, pathname) {
+  const match = pathname.match(/^\/api\/media\/([^/]+)$/);
+  if (!match) return json({ error: "not_found" }, 404);
+  if (!env.DB || typeof env.DB.prepare !== "function" || !env.MEDIA || typeof env.MEDIA.get !== "function" || typeof env.MEDIA.delete !== "function") return json({ error: "media_unavailable" }, 503);
+  if (request.method !== "GET" && request.method !== "DELETE") return json({ error: "method_not_allowed" }, 405, { allow: "GET, DELETE" });
+  if (request.method === "DELETE" && !sameOrigin(request)) return json({ error: "forbidden" }, 403);
+  const auth = await authenticatedUser(request, env);
+  if (!auth) return json({ error: "unauthorized" }, 401);
+  const id = match[1];
+  if (request.method === "DELETE") {
+    const deleted = await deleteMedia(env.DB, env.MEDIA, { id, userId: auth.user.id, now: Date.now() });
+    return deleted ? json({ status: "deleted" }) : json({ error: "media_not_found" }, 404);
+  }
+  const result = await getMedia(env.DB, env.MEDIA, { id, userId: auth.user.id, now: Date.now() });
+  if (!result) return json({ error: "media_not_found" }, 404);
+  return new Response(result.object.body, {
+    status: 200,
+    headers: {
+      "content-type": result.media.contentType,
+      "content-length": String(result.media.byteSize),
+      "cache-control": "private, no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "same-origin"
+    }
+  });
+}
+
 export default {
+  async scheduled(_event, env, ctx) {
+    if (!env.DB || typeof env.DB.prepare !== "function") return;
+    const now = Date.now();
+    const tasks = [reconcileStaleAiDebits(env.DB, { now, limit: 100 }).catch(() => {})];
+    if (env.MEDIA && typeof env.MEDIA.delete === "function") tasks.push(purgeExpiredMedia(env.DB, env.MEDIA, { now, limit: 100 }).catch(() => {}));
+    ctx.waitUntil(Promise.all(tasks));
+  },
   async fetch(request, env) {
-    const { pathname } = new URL(request.url);
+  const { pathname } = new URL(request.url);
 
     if (pathname === "/api/health") {
       if (request.method !== "GET") {
@@ -174,6 +460,23 @@ export default {
         storageConnectivity: "not_checked",
         businessFeaturesReady: false
       }, bound ? 200 : 503);
+    }
+
+    if (pathname === "/api/chat") {
+      if (!env.DB || typeof env.DB.prepare !== "function") return json({ error: "database_unavailable" }, 503);
+      try { return await chatRoute(request, env); }
+      catch { return json({ error: "chat_service_unavailable" }, 503); }
+    }
+
+    if (pathname === "/api/tts") {
+      if (!env.DB || typeof env.DB.prepare !== "function") return json({ error: "database_unavailable" }, 503);
+      try { return await ttsRoute(request, env); }
+      catch { return json({ error: "tts_service_unavailable" }, 503); }
+    }
+
+    if (pathname === "/api/media" || pathname.startsWith("/api/media/")) {
+      try { return await mediaRoute(request, env, pathname); }
+      catch { return json({ error: "media_service_unavailable" }, 503); }
     }
 
     if (pathname.startsWith("/api/auth/")) {

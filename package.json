@@ -11,7 +11,7 @@
     "predev": "npm run build && wrangler d1 migrations apply fengge-cloudflare-local --local",
     "dev": "wrangler dev --local",
     "start": "npm run dev",
-    "test": "node --test src/worker.test.js src/providers.test.js src/data/data.test.js src/auth/session.test.js src/auth/email.test.js"
+    "test": "node --test src/worker.test.js src/providers.test.js src/data/data.test.js src/auth/session.test.js src/auth/email.test.js src/media/media.test.js scripts/prepare-preview-config.test.js"
   },
   "devDependencies": {
     "miniflare": "5.20261203.0-beta",

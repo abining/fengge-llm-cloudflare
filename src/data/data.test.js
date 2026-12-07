@@ -5,7 +5,7 @@ import { readFile, readdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
-import { MAX_CREDITS, claimOtpSend, createChallenge, consumeChallenge, getUserByEmail, getSession, revokeSession, revokeUserSessions, setUserStatus, creditAccount, debitAccount, refundAccount, getAccount, getLedger } from "./index.js";
+import { MAX_CREDITS, claimAiRequest, claimOtpSend, createChallenge, consumeChallenge, getUserByEmail, getSession, revokeSession, revokeUserSessions, setUserStatus, creditAccount, debitAccount, refundAccount, getAccount, getLedger, reserveAiDebit, completeAiDebit, reconcileStaleAiDebits } from "./index.js";
 import worker from "../worker.js";
 
 const NOW = 1_800_000_000_000;
@@ -66,6 +66,16 @@ test("OTP email sends enforce a serialized cooldown and hourly quota", async () 
   }
   assert.equal(await claimOtpSend(db, { email, requestId: crypto.randomUUID(), now: NOW + 5 * 60_000 }), false);
   assert.equal(await claimOtpSend(db, { email, requestId: crypto.randomUUID(), now: NOW + 60 * 60_000 }), true);
+});
+
+test("chat request quota serializes concurrent calls and resets after one hour", async () => {
+  const user = await register("chat-rate-limit");
+  const results = await Promise.all(Array.from({ length: 40 }, () => claimAiRequest(db, {
+    userId: user.user.id, requestId: crypto.randomUUID(), now: NOW
+  })));
+  assert.equal(results.filter(Boolean).length, 30);
+  assert.equal(await claimAiRequest(db, { userId: user.user.id, requestId: crypto.randomUUID(), now: NOW + 59 * 60_000 }), false);
+  assert.equal(await claimAiRequest(db, { userId: user.user.id, requestId: crypto.randomUUID(), now: NOW + 60 * 60_000 }), true);
 });
 
 test("email authentication route creates a session cookie, returns the user, and logs out", async () => {
@@ -308,6 +318,59 @@ test("different refund keys racing for one debit cannot refund twice", async () 
   assert.ok(rejected.every((outcome) => outcome.reason.code === "already_refunded"));
   await assertBalance(user.id, 20);
   assert.equal((await getLedger(db, user.id)).length, 3);
+});
+
+test("AI debit reservation replay remains linked to one charge and stale cleanup refunds once", async () => {
+  const { user } = await register("ai-recovery-race");
+  await creditAccount(db, { userId: user.id, amount: 50, idempotencyKey: "ai-recovery-fund", reason: "test allocation", now: NOW });
+  const charge = { userId: user.id, amount: 11, idempotencyKey: "chat:recover-me", reason: "chat completion", requestType: "chat", now: NOW };
+  const reservations = await Promise.all(Array.from({ length: 12 }, () => reserveAiDebit(db, charge)));
+  assert.equal(new Set(reservations.map((entry) => entry.id)).size, 1);
+  assert.equal(reservations.filter((entry) => !entry.replayed).length, 1);
+  assert.ok(reservations.every((entry) => entry.request.status === "pending"));
+  await assertBalance(user.id, 39);
+
+  const cleanupTime = NOW + 15 * 60_000;
+  const outcomes = await Promise.all([
+    ...Array.from({ length: 8 }, () => reconcileStaleAiDebits(db, { now: cleanupTime, limit: 10 })),
+    ...Array.from({ length: 8 }, () => reserveAiDebit(db, { ...charge, now: cleanupTime }))
+  ]);
+  assert.equal(outcomes.filter((entry) => "refunded" in entry).reduce((sum, entry) => sum + entry.refunded, 0), 1);
+  const replay = await reserveAiDebit(db, { ...charge, now: cleanupTime + 1 });
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.request.status, "refunded");
+  const lateCompletion = await completeAiDebit(db, { userId: user.id, idempotencyKey: charge.idempotencyKey, now: cleanupTime + 2 });
+  assert.equal(lateCompletion.status, "refunded");
+  assert.equal(lateCompletion.completed, false);
+  await assertBalance(user.id, 50);
+  assert.equal((await getLedger(db, user.id)).filter((entry) => entry.kind === "debit").length, 1);
+  assert.equal((await getLedger(db, user.id)).filter((entry) => entry.kind === "refund" && entry.refundOf === replay.id).length, 1);
+});
+
+test("completion prevents stale reconciliation and bounded cleanup leaves later rows pending", async () => {
+  const { user } = await register("ai-recovery-complete");
+  await creditAccount(db, { userId: user.id, amount: 30, idempotencyKey: "ai-complete-fund", reason: "test allocation", now: NOW });
+  const completed = await reserveAiDebit(db, { userId: user.id, amount: 5, idempotencyKey: "tts:complete", reason: "text to speech", requestType: "tts", now: NOW });
+  assert.equal((await completeAiDebit(db, { userId: user.id, idempotencyKey: "tts:complete", now: NOW + 1 })).status, "completed");
+  const pending = await reserveAiDebit(db, { userId: user.id, amount: 7, idempotencyKey: "tts:pending", reason: "text to speech", requestType: "tts", now: NOW + 1 });
+  const bounded = await reconcileStaleAiDebits(db, { now: NOW + 15 * 60_000 + 1, limit: 1 });
+  assert.equal(bounded.scanned, 1);
+  assert.equal(bounded.refunded, 1);
+  assert.equal((await reserveAiDebit(db, { userId: user.id, amount: 5, idempotencyKey: "tts:complete", reason: "text to speech", requestType: "tts", now: NOW + 16 * 60_000 })).request.status, "completed");
+  assert.equal((await reserveAiDebit(db, { userId: user.id, amount: 7, idempotencyKey: "tts:pending", reason: "text to speech", requestType: "tts", now: NOW + 16 * 60_000 })).request.status, "refunded");
+  await assertBalance(user.id, 30 - 5);
+  assert.ok(completed.id);
+  assert.ok(pending.id);
+});
+
+test("ordinary failure refunds move the durable AI reservation to refunded", async () => {
+  const { user } = await register("ai-recovery-failure");
+  await creditAccount(db, { userId: user.id, amount: 10, idempotencyKey: "ai-failure-fund", reason: "test allocation", now: NOW });
+  const reservation = await reserveAiDebit(db, { userId: user.id, amount: 4, idempotencyKey: "chat:failure", reason: "chat completion", requestType: "chat", now: NOW });
+  await refundAccount(db, { userId: user.id, debitId: reservation.id, idempotencyKey: "chat-failure-refund", reason: "provider failure", now: NOW + 1 });
+  const replay = await reserveAiDebit(db, { userId: user.id, amount: 4, idempotencyKey: "chat:failure", reason: "chat completion", requestType: "chat", now: NOW + 2 });
+  assert.equal(replay.request.status, "refunded");
+  await assertBalance(user.id, 10);
 });
 
 test("disabled accounts reject new credit mutations and ledger pagination is scoped", async () => {
