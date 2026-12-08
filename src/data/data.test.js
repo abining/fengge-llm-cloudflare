@@ -42,13 +42,28 @@ after(async () => {
   if (persistence) await rm(persistence, { recursive: true, force: true });
 });
 
-async function register(label, { now = NOW, sessionTokenHash = digest(crypto.randomUUID()) } = {}) {
+async function register(label, { now = NOW, sessionTokenHash = digest(crypto.randomUUID()), welcomeCredits = 0 } = {}) {
   const email = `${label}-${crypto.randomUUID()}@example.test`;
   const challenge = await createChallenge(db, { email, purpose: "register", codeDigest, expiresAt: now + 60_000, now });
-  const auth = await consumeChallenge(db, { challengeId: challenge.id, codeDigest, sessionTokenHash, sessionExpiresAt: now + 3_600_000, now });
+  const auth = await consumeChallenge(db, { challengeId: challenge.id, codeDigest, sessionTokenHash, sessionExpiresAt: now + 3_600_000, welcomeCredits, now });
   assert.ok(auth);
   return { ...auth, sessionTokenHash, challenge };
 }
+
+test("registration grants welcome credits once and records a balanced ledger entry", async () => {
+  const auth = await register("welcome", { welcomeCredits: 10 });
+  await assertBalance(auth.user.id, 10);
+  const entries = await getLedger(db, auth.user.id);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].kind, "credit");
+  assert.equal(entries[0].reason, "welcome credits");
+
+  const login = await createChallenge(db, { email: auth.user.email, purpose: "login", codeDigest, expiresAt: NOW + 60_000, now: NOW });
+  const loggedIn = await consumeChallenge(db, { challengeId: login.id, codeDigest, sessionTokenHash: digest(crypto.randomUUID()), sessionExpiresAt: NOW + 3_600_000, welcomeCredits: 10, now: NOW });
+  assert.ok(loggedIn);
+  await assertBalance(auth.user.id, 10);
+  assert.equal((await getLedger(db, auth.user.id)).length, 1);
+});
 
 async function assertBalance(userId, expected) {
   assert.equal((await getAccount(db, userId)).balance, expected);
@@ -91,6 +106,7 @@ test("email authentication route creates a session cookie, returns the user, and
     OTP_SECRET: "test-only-secret-that-is-at-least-32-characters",
     RESEND_API_KEY: "test-only-key",
     EMAIL_FROM: "noreply@example.test",
+    WELCOME_CREDIT_TENTHS: "100",
     ASSETS: { fetch: () => new Response("asset") }
   };
   try {
@@ -120,7 +136,8 @@ test("email authentication route creates a session cookie, returns the user, and
 
     const ownAccount = await worker.fetch(new Request("https://app.example.test/api/account", { headers: { cookie: cookie.split(";")[0] } }), env);
     assert.equal(ownAccount.status, 200);
-    assert.equal((await ownAccount.json()).account.balance, 0);
+    assert.equal((await ownAccount.json()).account.balance, 10);
+    assert.equal((await getLedger(db, user.id))[0].reason, "welcome credits");
     const denied = await worker.fetch(new Request("https://app.example.test/api/admin/users/00000000-0000-4000-8000-000000000000/ledger", { headers: { cookie: cookie.split(";")[0] } }), env);
     assert.equal(denied.status, 403);
 

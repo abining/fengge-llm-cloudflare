@@ -30,6 +30,12 @@ test("preview config pins all Cloudflare targets to the isolated preview resourc
     assert.equal(config.d1_databases[0].database_id, expected.CF_PREVIEW_D1_ID);
     assert.equal(config.d1_databases[0].database_name, expected.CF_PREVIEW_D1_NAME);
     assert.equal(config.r2_buckets[0].bucket_name, expected.CF_PREVIEW_R2_BUCKET);
+    assert.equal(config.vars.CHAT_PROVIDER, "openai-compatible");
+    assert.equal(config.vars.MODEL_BASE_URL, "https://api.330103.xyz/v1");
+    assert.equal(config.vars.MODEL_NAME, "gemini-3.1-flash-lite");
+    assert.equal(config.vars.EMAIL_FROM, "noreply@330103.xyz");
+    assert.equal(config.vars.TTS_PROVIDER, "disabled");
+    assert.equal(config.vars.TTS_VOICE_AUTHORIZED, "false");
     assert.equal(config.workers_dev, true);
     assert.deepEqual(config.routes, undefined);
   } finally {

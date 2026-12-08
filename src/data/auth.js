@@ -24,12 +24,13 @@ export async function createChallenge(db, { email, purpose, codeDigest, expiresA
 
 // All writes are one D1 transaction. A random redemption id scopes subsequent
 // writes to the winning attempt; concurrent consumers cannot reuse the claim.
-export async function consumeChallenge(db, { challengeId, codeDigest, sessionTokenHash, sessionExpiresAt, now = Date.now() }) {
+export async function consumeChallenge(db, { challengeId, codeDigest, sessionTokenHash, sessionExpiresAt, welcomeCredits = 0, now = Date.now() }) {
   requireText(challengeId, "challengeId");
   requireDigest(codeDigest, "codeDigest");
   requireDigest(sessionTokenHash, "sessionTokenHash");
   requireTime(now);
   requireExpiry(sessionExpiresAt, now, MAX_SESSION_TTL_MS);
+  if (!Number.isSafeInteger(welcomeCredits) || welcomeCredits < 0 || welcomeCredits > 1_000_000_000_000) throw new DataError("invalid_input", "welcomeCredits is invalid");
   const redemptionId = crypto.randomUUID();
   const userId = crypto.randomUUID();
   const sessionId = crypto.randomUUID();
@@ -45,8 +46,13 @@ export async function consumeChallenge(db, { challengeId, codeDigest, sessionTok
       SELECT ?, email, ?, ? FROM auth_challenges
       WHERE id = ? AND redemption_id = ? AND purpose = 'register'
       ON CONFLICT(email) DO NOTHING`).bind(userId, now, now, challengeId, redemptionId),
-    db.prepare(`INSERT INTO accounts (user_id, created_at, updated_at)
-      SELECT id, ?, ? FROM users WHERE id = ?`).bind(now, now, userId),
+    db.prepare(`INSERT INTO accounts (user_id, balance, created_at, updated_at)
+      SELECT id, ?, ?, ? FROM users WHERE id = ?`).bind(welcomeCredits, now, now, userId),
+    db.prepare(`INSERT INTO ledger (id, user_id, actor_user_id, idempotency_key, kind, delta, balance_after, reason, created_at)
+      SELECT ?, u.id, u.id, ?, 'credit', ?, ?, 'welcome credits', ?
+      FROM users u JOIN accounts a ON a.user_id = u.id
+      WHERE u.id = ? AND u.created_at = ? AND a.created_at = ? AND ? > 0`)
+      .bind(crypto.randomUUID(), `signup-welcome:${userId}`, welcomeCredits, welcomeCredits, now, userId, now, now, welcomeCredits),
     db.prepare(`INSERT INTO sessions (id, user_id, token_hash, created_at, expires_at)
       SELECT ?, u.id, ?, ?, ? FROM users u JOIN auth_challenges c ON c.email = u.email
       WHERE c.id = ? AND c.redemption_id = ? AND u.status = 'active'
@@ -56,7 +62,7 @@ export async function consumeChallenge(db, { challengeId, codeDigest, sessionTok
       u.id AS user_id, u.email, u.role, u.status, u.created_at AS user_created_at
       FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?`).bind(sessionId)
   ]);
-  const row = result[4].results[0];
+  const row = result[5].results[0];
   return row ? {
     user: publicUser(row),
     session: { id: row.session_id, createdAt: row.session_created_at, expiresAt: row.expires_at }

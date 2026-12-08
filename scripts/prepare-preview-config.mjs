@@ -45,7 +45,12 @@ const config = {
   }],
   r2_buckets: [{ binding: "MEDIA", bucket_name: configured.CF_PREVIEW_R2_BUCKET }],
   vars: {
-    CHAT_PROVIDER: "disabled",
+    CHAT_PROVIDER: "openai-compatible",
+    MODEL_BASE_URL: "https://api.330103.xyz/v1",
+    MODEL_NAME: "gemini-3.1-flash-lite",
+    MODEL_MAX_TOKENS: "1500",
+    CHAT_CREDIT_COST: "1",
+    EMAIL_FROM: "noreply@330103.xyz",
     TTS_PROVIDER: "disabled",
     TTS_VOICE_AUTHORIZED: "false"
   }

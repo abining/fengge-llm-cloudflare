@@ -69,9 +69,11 @@ async function authRoute(request, env, pathname) {
     if (!input || typeof input.challengeId !== "string" || typeof input.code !== "string") return json({ error: "invalid_request" }, 400);
     try {
       const codeDigest = await otpDigest(input.code, env.OTP_SECRET);
+      const tenths = env.WELCOME_CREDIT_TENTHS === undefined || env.WELCOME_CREDIT_TENTHS === "" ? 0 : Number(env.WELCOME_CREDIT_TENTHS);
+      if (!Number.isSafeInteger(tenths) || tenths < 0 || tenths > 1_000_000_000_000 || tenths % 10 !== 0) return json({ error: "auth_service_unavailable" }, 503);
       const { token, tokenHash } = await newSessionToken();
       const now = Date.now();
-      const auth = await consumeChallenge(env.DB, { challengeId: input.challengeId, codeDigest, sessionTokenHash: tokenHash, sessionExpiresAt: now + 30 * 24 * 60 * 60 * 1000, now });
+      const auth = await consumeChallenge(env.DB, { challengeId: input.challengeId, codeDigest, sessionTokenHash: tokenHash, sessionExpiresAt: now + 30 * 24 * 60 * 60 * 1000, welcomeCredits: tenths / 10, now });
       if (!auth) return json({ error: "invalid_or_expired_code" }, 401);
       return json({ user: auth.user }, 201, { "set-cookie": sessionCookie(token) });
     } catch (error) {
