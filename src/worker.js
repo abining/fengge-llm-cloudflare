@@ -296,7 +296,7 @@ async function chatRoute(request, env) {
 }
 
 function ttsConfiguration(env) {
-  return env.TTS_PROVIDER === "openai-compatible" &&
+  return ["openai-compatible", "fish-audio"].includes(env.TTS_PROVIDER) &&
     typeof env.TTS_BASE_URL === "string" && env.TTS_BASE_URL.trim() &&
     typeof env.TTS_API_KEY === "string" && env.TTS_API_KEY.trim() &&
     typeof env.TTS_MODEL === "string" && env.TTS_MODEL.trim() &&

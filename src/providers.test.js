@@ -144,7 +144,7 @@ test('consumer return cancels the upstream chat body', async () => {
 test('TTS stays disabled or fails closed for unknown providers and missing voice authorization', async () => {
   let calls = 0;
   const fetchImpl = () => { calls++; throw new Error('Unexpected fetch'); };
-  for (const [env, code] of [[{}, 'TTS_DISABLED'], [ttsEnv({ TTS_PROVIDER: 'imaginary' }), 'PROVIDER_CONFIGURATION'], [ttsEnv({ TTS_VOICE_AUTHORIZED: undefined }), 'TTS_VOICE_UNAUTHORIZED'], [ttsEnv({ TTS_VOICE: '' }), 'PROVIDER_CONFIGURATION']]) {
+  for (const [env, code] of [[{}, 'TTS_DISABLED'], [ttsEnv({ TTS_PROVIDER: 'imaginary' }), 'PROVIDER_CONFIGURATION'], [ttsEnv({ TTS_VOICE_AUTHORIZED: undefined }), 'TTS_VOICE_UNAUTHORIZED'], [ttsEnv({ TTS_PROVIDER: 'fish-audio', TTS_VOICE_AUTHORIZED: 'false' }), 'TTS_VOICE_UNAUTHORIZED'], [ttsEnv({ TTS_VOICE: '' }), 'PROVIDER_CONFIGURATION']]) {
     await assert.rejects(createTtsProvider(env, { fetchImpl }).synthesize('Hello'), rejectsCode(code));
   }
   assert.equal(calls, 0);
@@ -158,6 +158,24 @@ test('TTS returns bounded binary data without storing or publishing media', asyn
     assert.equal(init.headers.authorization, 'Bearer test-key-never-real');
     assert.equal(init.redirect, 'error');
     assert.deepEqual(JSON.parse(init.body), { model: 'test-tts', voice: 'authorized-test-voice', input: 'Hello', response_format: 'mp3' });
+    return new Response(bytes, { headers: { 'content-type': 'audio/mpeg' } });
+  } });
+  assert.deepEqual(await provider.synthesize('Hello'), { kind: 'file', bytes, contentType: 'audio/mpeg' });
+});
+
+test('Fish Audio uses its REST endpoint, model header, and reference_id payload', async () => {
+  const bytes = Uint8Array.of(0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 0);
+  const provider = createTtsProvider(ttsEnv({
+    TTS_PROVIDER: 'fish-audio',
+    TTS_BASE_URL: 'https://api.fish.audio/v1',
+    TTS_MODEL: 's2.1-pro-free',
+    TTS_VOICE: 'authorized-test-reference'
+  }), { fetchImpl: async (url, init) => {
+    assert.equal(url, 'https://api.fish.audio/v1/tts');
+    assert.equal(init.headers.authorization, 'Bearer test-key-never-real');
+    assert.equal(init.headers.model, 's2.1-pro-free');
+    assert.equal(init.redirect, 'error');
+    assert.deepEqual(JSON.parse(init.body), { text: 'Hello', reference_id: 'authorized-test-reference', format: 'mp3' });
     return new Response(bytes, { headers: { 'content-type': 'audio/mpeg' } });
   } });
   assert.deepEqual(await provider.synthesize('Hello'), { kind: 'file', bytes, contentType: 'audio/mpeg' });

@@ -14,7 +14,7 @@ This is an independent Cloudflare implementation. It is not a migration of the N
 - Authenticated account/ledger reads and an admin credit adjustment API. Configure `ADMIN_EMAILS` with an exact, verified administrator email; adjustments record the acting user and require an idempotency key and reason.
 - Authenticated OpenAI-compatible chat route and a simple chat page. Chat stays disabled until configured; it streams provider chunks, cancels upstream work when the client disconnects, applies a fixed per-request credit cost, limits requests to 30/hour per user, and uses durable idempotency/refund recovery for interrupted requests.
 - Private R2 media routes enforce opaque server-generated keys, user ownership, expiration, deletion tombstones, and scheduled bounded cleanup.
-- Mock-tested OpenAI-compatible TTS provider, disabled by default and requiring an explicit voice-authorization setting. Completed media results can be safely replayed with the same idempotency key while the media remains available.
+- Mock-tested OpenAI-compatible and Fish Audio TTS providers, disabled by default and requiring an explicit voice-authorization setting. Completed media results can be safely replayed with the same idempotency key while the media remains available.
 
 ## Requirements and local checks
 

@@ -20,4 +20,6 @@
 - [x] [T210] 增加 D1 本地 migration/integration 与 Worker smoke tests，更新 `package.json`、Wrangler 配置和 GitHub CI。
 - [x] [T211] 运行测试、构建、依赖审计和本地 Worker 验证；修复发现的问题，不做格式化/类型检查。
 - [x] [T212] 独立审查 schema 幂等/并发、授权语音、私有音频、敏感数据和开源许可；问题修复后复验。
-- [ ] [T213] 在隔离新 D1/R2 部署 preview 并核对核心流程；邮箱 OTP secrets 与 GitHub 部署 token 尚未接好。只有所有验收项满足后评估生产发布。不得连接、导入或修改旧资源。
+- [x] [T213] 在隔离新 D1/R2 部署 preview 并核对健康检查；核心 API 返回 200，且只绑定专用预览 D1/R2。邮箱 OTP secrets 与 GitHub 部署 token 尚未接好。只有所有验收项满足后评估生产发布。不得连接、导入或修改旧资源。
+- [x] [T214] 按 Fish Audio REST 协议增加 TTS provider 与 mock 测试；仅允许固定 MP3 响应，并继续要求显式音色授权标记。验证未获授权时不发起上游请求。
+- [ ] [T215] 将邮箱 OTP 与聊天 provider 配置到隔离预览 Worker 并端到端验收；须先获得将对应凭证写入 Cloudflare Worker Secret 的操作时确认。保持 Fish TTS 音色授权关闭，直到授权与服务许可已核实。

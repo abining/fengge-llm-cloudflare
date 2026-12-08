@@ -5,8 +5,8 @@ export function createTtsProvider(env, { fetchImpl = globalThis.fetch } = {}) {
     async synthesize(text, { signal } = {}) {
       const provider = env.TTS_PROVIDER || 'disabled';
       if (provider === 'disabled') throw new ProviderError('TTS_DISABLED', 'Speech provider is not configured.', 503);
-      if (provider !== 'openai-compatible') throw new ProviderError('PROVIDER_CONFIGURATION', 'Unsupported speech provider.', 503);
-      const url = endpoint(required(env.TTS_BASE_URL), 'audio/speech');
+      if (!['openai-compatible', 'fish-audio'].includes(provider)) throw new ProviderError('PROVIDER_CONFIGURATION', 'Unsupported speech provider.', 503);
+      const url = endpoint(required(env.TTS_BASE_URL), provider === 'fish-audio' ? 'tts' : 'audio/speech');
       const key = required(env.TTS_API_KEY), model = required(env.TTS_MODEL), voice = required(env.TTS_VOICE);
       if (env.TTS_VOICE_AUTHORIZED !== 'true') throw new ProviderError('TTS_VOICE_UNAUTHORIZED', 'Speech voice authorization is not configured.', 503);
       if (typeof text !== 'string' || !text.trim() || text.length > 12000) throw new ProviderError('TTS_INPUT', 'Speech input is invalid.', 400);
@@ -14,10 +14,15 @@ export function createTtsProvider(env, { fetchImpl = globalThis.fetch } = {}) {
       let response;
       try {
         operation.signal.throwIfAborted();
+        const headers = { authorization: `Bearer ${key}`, 'content-type': 'application/json', accept: 'audio/mpeg' };
+        const body = provider === 'fish-audio'
+          ? { text, reference_id: voice, format: 'mp3' }
+          : { model, voice, input: text, response_format: 'mp3' };
+        if (provider === 'fish-audio') headers.model = model;
         response = await abortable(fetchImpl(url, {
           method: 'POST', redirect: 'error', signal: operation.signal,
-          headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', accept: 'audio/mpeg' },
-          body: JSON.stringify({ model, voice, input: text, response_format: 'mp3' })
+          headers,
+          body: JSON.stringify(body)
         }), operation.signal);
         if (!response.ok) throw new ProviderError('TTS_UPSTREAM', 'Speech provider rejected the request.');
         const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
